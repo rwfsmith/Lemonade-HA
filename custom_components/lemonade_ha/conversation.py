@@ -70,12 +70,25 @@ def _speech_text(text: str) -> str:
     return " ".join(_EMOJI_RE.sub("", text).split())
 
 
-def _tool_to_openai(tool: llm.Tool) -> dict:
+def _tool_to_openai(tool: llm.Tool, custom_serializer: Any = None) -> dict:
     """Convert an HA LLM Tool to an OpenAI-compatible function definition."""
     try:
-        from voluptuous_openapi import convert
-        params = convert(tool.parameters)
+        try:
+            # Recent HA versions ship probatio instead of voluptuous_openapi.
+            import probatio
+        except ImportError:
+            from voluptuous_openapi import convert
+            params = convert(tool.parameters, custom_serializer=custom_serializer)
+        else:
+            params = probatio.to_openapi(
+                tool.parameters,
+                custom_serializer=custom_serializer,
+                openapi_version="3.1.0",
+            )
     except Exception:
+        _LOGGER.warning(
+            "Could not convert parameters of tool %s", tool.name, exc_info=True
+        )
         params = {"type": "object", "properties": {}}
     return {
         "type": "function",
@@ -85,6 +98,13 @@ def _tool_to_openai(tool: llm.Tool) -> dict:
             "parameters": params,
         },
     }
+
+
+def _tool_result_to_json(result: Any) -> str:
+    """Serialize a tool result; newer HA versions return llm.ToolResult, not a dict."""
+    if hasattr(result, "data"):
+        result = {"error": result.data} if getattr(result, "error", False) else result.data
+    return json.dumps(result, ensure_ascii=False, default=str)
 
 
 async def _get_llm_tools(
@@ -104,12 +124,13 @@ async def _get_llm_tools(
         if "user_prompt" in llm_ctx_params:
             ctx_kwargs["user_prompt"] = user_input.text
         if "assistant" in llm_ctx_params:
-            ctx_kwargs["assistant"] = ha_conversation.HOME_ASSISTANT_AGENT
+            # Entity exposure is keyed by the assistant id, not the agent entity id.
+            ctx_kwargs["assistant"] = ha_conversation.DOMAIN
         if "device_id" in llm_ctx_params:
             ctx_kwargs["device_id"] = user_input.device_id
         llm_context = llm.LLMContext(**ctx_kwargs)
         llm_api = await llm.async_get_api(hass, "assist", llm_context)
-        tools = [_tool_to_openai(t) for t in llm_api.tools]
+        tools = [_tool_to_openai(t, llm_api.custom_serializer) for t in llm_api.tools]
         full_system = f"{system_prompt}\n\n{llm_api.api_prompt}"
         _LOGGER.debug("Loaded %d HA tools", len(tools))
         return tools, full_system, llm_api
@@ -250,11 +271,11 @@ class LemonadeLlmEntity(ConversationEntity):
                     result = await llm_api.async_call_tool(
                         llm.ToolInput(tool_name=tool_name, tool_args=tool_args)
                     )
-                    result_str = json.dumps(result)
+                    result_str = _tool_result_to_json(result)
                     _LOGGER.debug("Tool %s(%s) → %s", tool_name, tool_args, result_str)
                 except Exception as exc:
                     result_str = json.dumps({"error": str(exc)})
-                    _LOGGER.warning("Tool %s failed: %s", tool_name, exc)
+                    _LOGGER.warning("Tool %s(%s) failed: %s", tool_name, tool_args, exc)
                 history.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
