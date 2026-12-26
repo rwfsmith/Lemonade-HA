@@ -33,7 +33,12 @@ class LemonadeClient:
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(base_url=self._base_url)
+            self._session = aiohttp.ClientSession(
+                base_url=self._base_url,
+                # Lemonade closes connections after streamed responses, so reusing
+                # one fails with ServerDisconnectedError.
+                connector=aiohttp.TCPConnector(force_close=True),
+            )
         return self._session
 
     async def close(self) -> None:

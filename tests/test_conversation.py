@@ -6,7 +6,7 @@ import importlib.util
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from test_client import _COMPONENT, _PACKAGE
 
@@ -227,3 +227,56 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(conversation.__name__, level="WARNING"):
             result = await self.turn("Turn on the light")
         self.assertEqual(result.response.speech, "No access.")
+
+    async def test_tool_result_object_is_sent_to_the_model_as_json(self):
+        api = SimpleNamespace(async_call_tool=AsyncMock(
+            return_value=SimpleNamespace(data={"state": "21 °C"}, error=False)
+        ))
+        replies = iter([
+            ("", [{"id": "call", "function": {"name": "test", "arguments": "{}"}}]),
+            ("Done.", []),
+        ])
+
+        async def reply(*, messages, **kwargs):
+            self.messages.append(deepcopy(messages))
+            return next(replies)
+
+        self.client.chat_completion.side_effect = reply
+        with (
+            patch.object(conversation, "_get_llm_tools", return_value=([], "", api)),
+            patch.object(conversation.llm, "ToolInput", SimpleNamespace, create=True),
+        ):
+            result = await self.turn("How warm is it?")
+        self.assertEqual(result.response.speech, "Done.")
+        self.assertEqual(self.messages[-1][-1]["content"], '{"state": "21 °C"}')
+
+
+class ToolTests(unittest.TestCase):
+    def test_tool_result_formats(self):
+        to_json = conversation._tool_result_to_json
+        self.assertEqual(to_json({"ok": True}), '{"ok": true}')
+        self.assertEqual(
+            to_json(SimpleNamespace(data="No match", error=True)), '{"error": "No match"}'
+        )
+
+    def test_schema_uses_probatio_with_the_api_serializer(self):
+        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+        probatio = ModuleType("probatio")
+        probatio.to_openapi = Mock(return_value=schema)
+        tool = SimpleNamespace(name="HassTurnOn", description="On", parameters=object())
+        serializer = object()
+        with patch.dict(sys.modules, {"probatio": probatio}):
+            result = conversation._tool_to_openai(tool, serializer)
+        self.assertEqual(result["function"]["parameters"], schema)
+        probatio.to_openapi.assert_called_once_with(
+            tool.parameters, custom_serializer=serializer, openapi_version="3.1.0"
+        )
+
+    def test_schema_falls_back_to_voluptuous_openapi(self):
+        schema = {"type": "object", "properties": {"area": {"type": "string"}}}
+        legacy = ModuleType("voluptuous_openapi")
+        legacy.convert = Mock(return_value=schema)
+        tool = SimpleNamespace(name="HassTurnOn", description="On", parameters=object())
+        with patch.dict(sys.modules, {"probatio": None, "voluptuous_openapi": legacy}):
+            result = conversation._tool_to_openai(tool)
+        self.assertEqual(result["function"]["parameters"], schema)
